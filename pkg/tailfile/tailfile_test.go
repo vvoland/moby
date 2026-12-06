@@ -543,3 +543,52 @@ func TestNewTailReader(t *testing.T) {
 		})
 	})
 }
+
+// staleSizeReaderAt reports a Size larger than the actually-readable data,
+// simulating a log file that was rotated/truncated after its size was sampled
+// (issue #53591). Reads past the real EOF return (0, io.EOF). Without the
+// truncation handling, (*scanner).Scan re-issues the same zero-length read
+// forever. The read bound makes a regression fail fast instead of hanging CI.
+type staleSizeReaderAt struct {
+	t     *testing.T
+	data  []byte
+	size  int64
+	max   int
+	reads int
+}
+
+func (r *staleSizeReaderAt) Size() int64 { return r.size }
+
+func (r *staleSizeReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	r.reads++
+	if r.max > 0 && r.reads > r.max {
+		r.t.Fatalf("tail reader did not terminate after %d reads; stale Size / past-EOF zero-length read loop (#53591)", r.max)
+	}
+	if off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// TestNewTailReaderStaleSizeZeroRead covers #53591: a SizeReaderAt whose Size()
+// is stale (larger than the data actually readable) makes ReadAt return a
+// zero-length read with io.EOF past the new end. The scanner must detect the
+// truncated end and restart there instead of re-issuing the same read forever.
+func TestNewTailReaderStaleSizeZeroRead(t *testing.T) {
+	t.Parallel()
+
+	data := []byte(strings.Repeat("line\n", 20)) // 100 bytes
+	r := &staleSizeReaderAt{t: t, data: data, size: int64(blockSize * 4), max: 1000}
+
+	tail, n, err := NewTailReaderWithDelimiter(context.Background(), r, 5, []byte("\n"))
+	assert.NilError(t, err)
+	assert.Equal(t, n, 5)
+
+	got, err := io.ReadAll(tail)
+	assert.NilError(t, err)
+	assert.Equal(t, string(got), strings.Repeat("line\n", 5))
+}
